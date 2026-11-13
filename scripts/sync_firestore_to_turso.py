@@ -27,6 +27,15 @@ def as_int(value, default=0) -> int:
         return default
 
 
+def as_float(value, default=0.0) -> float:
+    try:
+        if value is None:
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def epoch_seconds(value) -> int:
     if isinstance(value, datetime):
         dt = value
@@ -55,12 +64,49 @@ def first_image_url(images) -> str:
     return ""
 
 
+def ensure_schema_migrations(conn):
+    """
+    Safely adds missing feed_content columns without
+    deleting or rebuilding existing records.
+    """
+
+    cursor = conn.execute("PRAGMA table_info(feed_content)")
+    existing_columns = {
+        row[1] for row in cursor.fetchall()
+    }
+
+    migrations = {
+        "duration": "REAL",
+        "subtitles_json": "TEXT",
+    }
+
+    for column, column_type in migrations.items():
+        if column not in existing_columns:
+            conn.execute(
+                f"ALTER TABLE feed_content "
+                f"ADD COLUMN {column} {column_type}"
+            )
+            print(f"Added missing column: {column}")
+
+    conn.commit()
+
+
 def normalize_video(doc, run_id):
     data = doc.to_dict() or {}
 
     cost = as_int(data.get("cost"))
     likes = data.get("likes") or []
     views = data.get("views", 0)
+
+    duration = as_float(data.get("duration"))
+
+    raw_subtitles = data.get("subtitles") or {}
+
+    subtitles = (
+        raw_subtitles
+        if isinstance(raw_subtitles, dict)
+        else {}
+    )
 
     return {
         "content_id": f"video:{doc.id}",
@@ -74,16 +120,31 @@ def normalize_video(doc, run_id):
         "published_at": epoch_seconds(data.get("datePublished")),
         "likes_count": as_int(likes),
         "views_count": as_int(views),
+
         # Treat priced videos as premium in the feed projection.
         # Firestore remains authoritative for actual purchase access.
         "is_premium": int(cost > 0),
+
         "cost": cost,
         "language": str(data.get("language") or "English"),
         "is_available": 1,
         "images_json": "[]",
         "comment_count": as_int(data.get("commentCount")),
+
+        # Newly synchronized VideoModel fields.
+        "duration": duration,
+        "subtitles_json": json.dumps(
+            subtitles,
+            ensure_ascii=False,
+            default=str
+        ),
+
         "sync_run_id": run_id,
-        "likes_json": json.dumps(likes, ensure_ascii=False, default=str),
+        "likes_json": json.dumps(
+            likes,
+            ensure_ascii=False,
+            default=str
+        ),
         "viewers_json": None,
     }
 
@@ -113,20 +174,36 @@ def normalize_post(doc, run_id):
         "thumbnail_url": first_image_url(images),
         "published_at": epoch_seconds(data.get("datePublished")),
         "likes_count": as_int(likes),
+
         # Post views are viewer IDs; use their count for ranking.
         "views_count": as_int(views),
+
         "is_premium": int(bool(data.get("isPremium", False))),
         "cost": cost,
         "language": str(data.get("language") or "English"),
         "is_available": 1,
-        "images_json": json.dumps(images, ensure_ascii=False, default=str),
+        "images_json": json.dumps(
+            images,
+            ensure_ascii=False,
+            default=str
+        ),
         "comment_count": as_int(data.get("commentCount")),
+
+        # Videos and posts share these columns.
+        # Posts do not have VideoModel duration or subtitles.
+        "duration": None,
+        "subtitles_json": None,
+
         "sync_run_id": run_id,
         "likes_json": json.dumps(
-            likes, ensure_ascii=False, default=str
+            likes,
+            ensure_ascii=False,
+            default=str
         ),
         "viewers_json": json.dumps(
-            views, ensure_ascii=False, default=str
+            views,
+            ensure_ascii=False,
+            default=str
         ),
     }
 
@@ -137,9 +214,11 @@ INSERT INTO feed_content (
     title, description, media_url, thumbnail_url,
     published_at, likes_count, views_count,
     is_premium, cost, language, is_available,
-    synced_at, images_json, comment_count, sync_run_id, likes_json, viewers_json
+    synced_at, images_json, comment_count, sync_run_id,
+    likes_json, viewers_json,
+    duration, subtitles_json
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(content_id) DO UPDATE SET
     source_id = excluded.source_id,
     content_type = excluded.content_type,
@@ -160,7 +239,9 @@ ON CONFLICT(content_id) DO UPDATE SET
     comment_count = excluded.comment_count,
     sync_run_id = excluded.sync_run_id,
     likes_json = excluded.likes_json,
-    viewers_json = excluded.viewers_json
+    viewers_json = excluded.viewers_json,
+    duration = excluded.duration,
+    subtitles_json = excluded.subtitles_json
 """
 
 
@@ -186,6 +267,7 @@ def main():
         normalize_video(doc, run_id="pending")
         for doc in videos
     ]
+
     records.extend(
         normalize_post(doc, run_id="pending")
         for doc in posts
@@ -211,6 +293,9 @@ def main():
     )
 
     try:
+        # Apply non-destructive schema migrations before upserting.
+        ensure_schema_migrations(conn)
+
         for record in records:
             values = (
                 record["content_id"],
@@ -234,7 +319,10 @@ def main():
                 record["sync_run_id"],
                 record["likes_json"],
                 record["viewers_json"],
+                record["duration"],
+                record["subtitles_json"],
             )
+
             conn.execute(UPSERT_SQL, values)
 
         # Commit the upserts before deleting stale records.
@@ -246,6 +334,7 @@ def main():
             "OR sync_run_id != ?",
             (run_id,),
         )
+
         conn.commit()
 
         print(f"Sync completed. Videos: {len(videos)}")
