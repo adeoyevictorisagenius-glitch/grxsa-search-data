@@ -1,14 +1,21 @@
 
-name: Sync GRXSA Feed to Turso
+name: Sync GRXSA Feed and Generate Rankings
 
 on:
   workflow_dispatch:
 
+  schedule:
+    - cron: '*/30 * * * *'
+
 permissions:
   contents: read
 
+concurrency:
+  group: grxsa-feed-pipeline
+  cancel-in-progress: false
+
 jobs:
-  sync-feed:
+  sync-and-rank:
     runs-on: ubuntu-latest
 
     steps:
@@ -19,6 +26,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
 
       - name: Install dependencies
         run: pip install -r scripts/requirements.txt
@@ -29,3 +38,10 @@ jobs:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
         run: python scripts/sync_firestore_to_turso.py
+
+      - name: Generate default and personalized feeds
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+        run: python scripts/generate_feed_rankings.py
