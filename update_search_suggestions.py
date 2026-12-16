@@ -197,15 +197,14 @@ def collect_firestore_suggestions(db):
     # User suggestions
     for snapshot in db.collection("users").stream():
         data = snapshot.to_dict() or {}
-
+    
         if document_is_deleted(data):
             continue
-
-        for field in ("username"):
-            value = clean_text(data.get(field))
-
-            if value:
-                suggestions.append(value)
+    
+        value = clean_text(data.get("username"))
+    
+        if value:
+            suggestions.append(value)
 
     # Video suggestions
     for snapshot in db.collection("videos").stream():
